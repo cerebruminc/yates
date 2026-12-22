@@ -1,5 +1,17 @@
 # Changelog
 
+## [5.1.0](https://github.com/cerebruminc/yates/compare/v5.0.0...v5.1.0) (2026-12-22)
+
+
+### Features
+
+* add findManyWritable for read and update policy checks ([4b7f4bf](https://github.com/cerebruminc/yates/commit/4b7f4bfc660f65fcc092fba10c539306d17cd694))
+
+
+### Bug Fixes
+
+* use trusted publishing for npm releases ([38554c1](https://github.com/cerebruminc/yates/commit/38554c1b5e622807c89697cac6af17e25e4edea1))
+
 ## [5.0.0](https://github.com/cerebruminc/yates/compare/v4.1.0...v5.0.0) (2026-08-14)
 
 
