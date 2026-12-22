@@ -1,15 +1,20 @@
 import * as crypto from "crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
+import { PrismaClientKnownRequestError } from "@prisma/client/runtime/client";
+import { AsyncLocalStorage } from "async_hooks";
 import logger from "debug";
 import cloneDeep from "lodash/cloneDeep";
 import difference from "lodash/difference";
 import flatMap from "lodash/flatMap";
+import isEqual from "lodash/isEqual";
 import map from "lodash/map";
 import toPairs from "lodash/toPairs";
 import { Expression, RuntimeDataModel, expressionToSQL } from "./expressions";
 import {
 	FIND_MANY_WRITABLE,
+	WRITABLE_READ,
 	createWritableLockQuery,
+	lockAndRead,
 } from "./find-many-writable";
 
 export { findManyWritable } from "./find-many-writable";
@@ -313,6 +318,137 @@ const runInScope = async <T>(
 	}
 
 	return operationResult as T;
+};
+
+interface ActiveQuery {
+	transactionId: string;
+	scope: QueryScope | null;
+	ended: boolean;
+}
+
+/**
+ * The queries that the caller runs inside of. An extension applied after Yates
+ * can query its own transaction, or reach it again through another one.
+ */
+const activeQueries = new AsyncLocalStorage<ActiveQuery[]>();
+
+const findActiveQuery = (transactionId: string) =>
+	activeQueries
+		.getStore()
+		?.find((q) => !q.ended && q.transactionId === transactionId);
+
+// Prisma shares one transaction ID across savepoints. Once a parent rolls
+// back, a late child query or commit would affect the enclosing transaction.
+const IS_ROLLED_BACK = Symbol("yates.isRolledBack");
+/** The client that opened the transaction, including any later extensions. */
+const OPENED_BY = Symbol("yates.openedBy");
+type InteractiveTransaction = {
+	id: string;
+	[IS_ROLLED_BACK]?: () => boolean;
+	[OPENED_BY]?: any;
+};
+
+/** The last queued operation for each interactive transaction. */
+const transactionQueues = new Map<string, Promise<void>>();
+
+/** Runs an operation after the earlier ones on the same transaction. */
+const enqueue = async <T>(
+	transaction: InteractiveTransaction,
+	operation: () => Promise<T>,
+): Promise<T> => {
+	const transactionId = transaction.id;
+	const run = async () => {
+		if (transaction[IS_ROLLED_BACK]?.()) {
+			// Prisma can't tell that a savepoint is gone. Report it the way that
+			// Prisma reports any other closed transaction.
+			throw new PrismaClientKnownRequestError(
+				"Transaction API error: Transaction already closed: A query or nested transaction cannot be executed on a transaction that was rolled back.",
+				{
+					code: "P2028",
+					clientVersion: transaction[OPENED_BY]?._clientVersion,
+				},
+			);
+		}
+		return operation();
+	};
+	if (findActiveQuery(transactionId)) {
+		// An extension applied after Yates sent this from inside its own query,
+		// so waiting for that query's turn to end would be a deadlock.
+		return run();
+	}
+
+	const result = Promise.resolve(transactionQueues.get(transactionId)).then(
+		run,
+	);
+	const clear = () => {
+		if (transactionQueues.get(transactionId) === end) {
+			transactionQueues.delete(transactionId);
+		}
+	};
+	const end = result.then(clear, clear);
+	transactionQueues.set(transactionId, end);
+	return result;
+};
+
+/**
+ * Track rollbacks at every level. Each nested transaction uses a savepoint
+ * on its parent's connection, so queue its boundaries with the model queries.
+ */
+const queueSavepoints = (client: any, parent?: InteractiveTransaction) => {
+	const engine = client._engine;
+	let rolledBack = false;
+	const isRolledBack = (): boolean =>
+		rolledBack || !!parent?.[IS_ROLLED_BACK]?.();
+	return {
+		transaction: (action: string, ...params: unknown[]) => {
+			const run = async () => {
+				if (action === "rollback") {
+					rolledBack = true;
+				}
+				const info = await engine.transaction(action, ...params);
+				return (
+					info && {
+						...info,
+						[IS_ROLLED_BACK]: isRolledBack,
+						[OPENED_BY]: client,
+					}
+				);
+			};
+			return parent ? enqueue(parent, run) : run();
+		},
+	};
+};
+
+/**
+ * Runs the queries on an interactive transaction one at a time. The role and
+ * settings belong to the connection, so overlapping queries would clear each
+ * other's scope part-way through.
+ */
+const runSerialized = async <T>(
+	tx: PrismaExecutor,
+	transaction: InteractiveTransaction,
+	scope: QueryScope | null,
+	query: () => Promise<T>,
+): Promise<T> => {
+	const outer = findActiveQuery(transaction.id);
+	if (outer && !isEqual(scope, outer.scope)) {
+		throw new Error(
+			"An extension applied after Yates can't query its own transaction with a different context",
+		);
+	}
+
+	return enqueue(transaction, async () => {
+		if (outer) {
+			return query();
+		}
+		const active = { transactionId: transaction.id, scope, ended: false };
+		const parents = activeQueries.getStore()?.filter((q) => !q.ended) ?? [];
+		const run = () =>
+			activeQueries.run([...parents, active], query).finally(() => {
+				active.ended = true;
+			});
+		return scope ? runInScope(tx, scope, run) : run();
+	});
 };
 
 export class Yates {
@@ -739,9 +875,24 @@ export class Yates {
 
 		const client = prisma.$extends({
 			name: "Yates client",
-			// Keep the internal method out of the public client type. Consumers
+			// Keep the internal methods out of the public client type. Consumers
 			// use the typed helper, including callers that retain PrismaClient.
 			client: {
+				$transaction(this: any, ...params: any[]) {
+					const transact = (prisma as any).$transaction;
+					if (typeof params[0] !== "function")
+						return transact.apply(this, params);
+					// Start synchronously so Prisma registers the nested transaction
+					// before control returns to its caller.
+					return this._createPrismaPromise(
+						(parent?: InteractiveTransaction) => {
+							const client = Object.create(this, {
+								_engine: { value: queueSavepoints(this, parent) },
+							});
+							return transact.apply(client, params);
+						},
+					).then();
+				},
 				async [FIND_MANY_WRITABLE](
 					this: any,
 					model: string,
@@ -759,27 +910,28 @@ export class Yates {
 						model,
 						ids,
 					);
+					const read = { scope, lockQuery, locked: false };
 
-					return this.$transaction(
-						async (tx: any) => {
-							return runInScope(tx, scope, async () => {
-								const writable: { id: string }[] =
-									await tx.$queryRaw(lockQuery);
-								// Keep the lock and the read in this transaction. Use the
-								// extended delegate so ordinary middleware and selects apply.
-								return tx[model].findMany({
-									...args,
-									where: {
-										AND: [
-											args.where ?? {},
-											{ id: { in: writable.map(({ id }) => id) } },
-										],
-									},
-								});
-							});
-						},
-						{ maxWait: txMaxWait, timeout: txTimeout },
+					// Mark the request so the Yates query extension can lock the rows
+					// and add the permitted IDs once, after earlier query extensions.
+					const rows = await this._createPrismaPromise((transaction: unknown) =>
+						this._request({
+							action: "findMany",
+							args,
+							clientMethod: `${model}.findMany`,
+							dataPath: [],
+							jsModelName: model,
+							model: this[model].$name,
+							transaction,
+							[WRITABLE_READ]: read,
+						}),
 					);
+					if (!read.locked) {
+						throw new Error(
+							"findManyWritable: a query extension returned rows without checking them",
+						);
+					}
+					return rows;
 				},
 			} as Record<never, never>,
 			query: {
@@ -792,27 +944,55 @@ export class Yates {
 							return (query as any)(args);
 						}
 
-						const scope = getScope();
+						const requestParams = (params as any).__internalParams;
+						const isInteractive = requestParams?.transaction?.kind === "itx";
+						const read = requestParams?.[WRITABLE_READ];
+						const scope: QueryScope | null = read ? read.scope : getScope();
+
+						const runInTransaction = (transaction: any) => {
+							if (read && findActiveQuery(transaction.id)) {
+								// Its savepoint could undo queries that the extension overlaps
+								throw new Error(
+									"findManyWritable can't run inside another query on the same transaction. Apply the extension that calls it before Yates",
+								);
+							}
+							const txClient = (prisma as any)._createItxClient(transaction);
+							const findRows = async (rowArgs: any, hooks: object) => {
+								const request = { ...requestParams, ...hooks, transaction };
+								const rows = await (query as any)(rowArgs, request);
+								// Prisma applies result extensions with the final arguments
+								requestParams.args = request.args;
+								return rows;
+							};
+							return runSerialized(txClient, transaction, scope, async () =>
+								read
+									? lockAndRead(txClient, read, args, findRows)
+									: query(args),
+							);
+						};
 
 						// If the context is null, the middleware is explicitly skipped
 						if (scope === null) {
-							return query(args);
+							return isInteractive
+								? runInTransaction(requestParams.transaction)
+								: query(args);
 						}
 
 						const { pgRole, settings } = scope;
 
 						try {
-							const requestParams = (params as any).__internalParams;
-
-							if (requestParams?.transaction?.kind === "itx") {
-								const txClient = (prisma as any)._createItxClient(
-									requestParams.transaction,
-								);
-								return await runInScope(txClient, scope, () => query(args));
+							if (isInteractive) {
+								return await runInTransaction(requestParams.transaction);
 							}
 
 							return await prisma.$transaction(
 								async (tx) => {
+									if (read) {
+										return await (tx as any)._createPrismaPromise(
+											runInTransaction,
+										);
+									}
+
 									await tx.$executeRawUnsafe(`SET LOCAL ROLE ${pgRole}`);
 									for (const [key, value] of toPairs(settings)) {
 										await tx.$executeRaw`SELECT set_config(${key}, ${value.toString()}, true);`;

@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { v4 as uuid } from "uuid";
 import { setup } from "../../src";
 import { createPrismaClient } from "../helpers/prisma-client";
@@ -693,5 +693,215 @@ describe("nested transactions", () => {
 		});
 
 		expect(result2.balance).toBe(200);
+	});
+
+	describe("with overlapping queries", () => {
+		const admin = createPrismaClient();
+		const createAccountClient = async (scoped = true) => {
+			const role = `USER_${uuid()}`;
+			const client = await setup({
+				prisma: createPrismaClient(),
+				getRoles: ({ Account }) => ({
+					[role]: [Account.create, Account.read, Account.update],
+				}),
+				getContext: () =>
+					scoped ? { role, context: { "test.setting": "1" } } : null,
+			});
+			return client as PrismaClient;
+		};
+		const createAccount = (tx: Prisma.TransactionClient, email: string) =>
+			tx.account.create({ data: { email } });
+		const getCurrentUser = (tx: Prisma.TransactionClient) =>
+			tx.$queryRaw`SELECT current_user::text`;
+		const findEmails = async (emails: string[]) => {
+			const where = { email: { in: emails } };
+			const accounts = await admin.account.findMany({ where });
+			return accounts.map(({ email }) => email);
+		};
+
+		const contexts = [
+			["a role", true],
+			["no context", false],
+		] as const;
+
+		it.each(contexts)(
+			"should keep the writes of a failed nested transaction out of its parent with %s",
+			async (_name, scoped) => {
+				const client = await createAccountClient(scoped);
+				const [queued, sibling, late, after] = [1, 2, 3, 4].map(() => uuid());
+
+				await client.$transaction(async (outer) => {
+					const roleBefore = await getCurrentUser(outer);
+					let lateWrite: Promise<unknown> | undefined;
+					await expect(
+						outer.$transaction((inner) => {
+							const failure = inner.account
+								.update({ where: { email: uuid() }, data: { balance: 1 } })
+								.then();
+							lateWrite = createAccount(inner, queued).then(() =>
+								createAccount(inner, late),
+							);
+							return Promise.all([
+								failure,
+								lateWrite,
+								createAccount(inner, sibling),
+							]);
+						}),
+					).rejects.toMatchObject({ code: "P2025" });
+					// The late write must not set its role before Yates rejects it
+					expect(await getCurrentUser(outer)).toEqual(roleBefore);
+					await expect(lateWrite).rejects.toMatchObject({
+						code: "P2028",
+						message: expect.stringContaining("was rolled back"),
+					});
+
+					await createAccount(outer, after);
+				});
+
+				expect(await findEmails([queued, sibling, late, after])).toEqual([
+					after,
+				]);
+			},
+		);
+
+		it.each(contexts)(
+			"should report a query after a top-level rollback the way Prisma does with %s",
+			async (_name, scoped) => {
+				for (const client of [
+					await createAccountClient(scoped),
+					createPrismaClient(),
+				]) {
+					let late: Prisma.TransactionClient | undefined;
+					await expect(
+						client.$transaction(async (tx) => {
+							late = tx;
+							throw new Error("failed");
+						}),
+					).rejects.toThrow("failed");
+					const error = await late?.account.count().catch((e) => e);
+					expect(error).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+					expect(error).toMatchObject({
+						code: "P2028",
+						clientVersion: Prisma.prismaVersion.client,
+						message: expect.stringMatching(
+							/Transaction already closed: .* cannot be executed on a transaction that was rolled back/,
+						),
+					});
+				}
+			},
+		);
+
+		it.each(contexts)(
+			"should not let a nested commit race a top-level rollback with %s",
+			async (_name, scoped) => {
+				const client = await createAccountClient(scoped);
+				const email = uuid();
+				await expect(
+					client.$transaction(async (outer) => {
+						await createAccount(outer, email);
+						await Promise.all([
+							outer.$transaction(async () => {}),
+							Promise.reject(new Error("outer failed")),
+						]);
+					}),
+				).rejects.toThrow("outer failed");
+				expect(await findEmails([email])).toEqual([]);
+			},
+		);
+
+		it.each(contexts)(
+			"should commit nothing if a deeper transaction is open when its parent fails with %s",
+			async (_name, scoped) => {
+				const client = await createAccountClient(scoped);
+
+				// Prisma rolls back each level in turn, so commit at different points
+				for (const writes of [0, 1, 2, 3]) {
+					const emails = Array.from({ length: writes + 1 }, () => uuid());
+					await expect(
+						client.$transaction(async (outer) => {
+							await createAccount(outer, emails[0]);
+							await outer.$transaction((middle) =>
+								Promise.all([
+									middle.account.update({
+										where: { email: uuid() },
+										data: { balance: 1 },
+									}),
+									middle.$transaction(async (inner) => {
+										for (const email of emails.slice(1)) {
+											await createAccount(inner, email);
+										}
+									}),
+								]),
+							);
+						}),
+					).rejects.toMatchObject({ code: "P2025" });
+					expect(await findEmails(emails)).toEqual([]);
+				}
+			},
+		);
+
+		it("should let a later extension return to its transaction through another one", async () => {
+			const client = await createAccountClient();
+			const steps: (() => Promise<number>)[] = [];
+			const extended = client.$extends({
+				query: {
+					account: {
+						async count({ args, query }) {
+							await steps.shift()?.();
+							return query(args);
+						},
+					},
+				},
+			});
+
+			await extended.$transaction(async (first) => {
+				steps.push(
+					() => extended.$transaction((second) => second.account.count()),
+					// The first query is still waiting for the extension
+					() => first.$transaction((nested) => nested.account.count()),
+					() => first.account.count(),
+				);
+				await first.account.count();
+			});
+			expect(steps).toEqual([]);
+		});
+
+		it("should not open a nested transaction in the middle of another query", async () => {
+			const client = await createAccountClient();
+			const [outside, inside] = [uuid(), uuid()];
+
+			await client.$transaction(async (outer) => {
+				const roleBefore = await getCurrentUser(outer);
+				const write = createAccount(outer, outside).then();
+				// The write has set its role once this returns
+				await getCurrentUser(outer);
+				await expect(
+					outer.$transaction(async (inner) => {
+						await createAccount(inner, inside);
+						throw new Error("rejected by the caller");
+					}),
+				).rejects.toThrow("rejected by the caller");
+				await write;
+
+				// A savepoint from inside the write would restore its role
+				expect(await getCurrentUser(outer)).toEqual(roleBefore);
+			});
+
+			expect(await findEmails([outside, inside])).toEqual([outside]);
+		});
+
+		it("should still reject a nested transaction that isn't awaited", async () => {
+			const client = await createAccountClient();
+			const email = uuid();
+
+			await expect(
+				client.$transaction(async (outer) => {
+					await createAccount(outer, email);
+					outer.$transaction(() => new Promise(() => {}));
+				}),
+			).rejects.toThrow("while a nested transaction is still active");
+
+			expect(await findEmails([email])).toEqual([]);
+		});
 	});
 });

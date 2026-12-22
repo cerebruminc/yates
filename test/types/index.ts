@@ -160,6 +160,10 @@ const run = async () => {
 	// @ts-expect-error
 	await findManyWritable(client, "post", ["1"], {});
 
+	const model = Math.random() < 0.5 ? "user" : "post";
+	// @ts-expect-error Every possible model must have a unique string ID
+	await findManyWritable(client, model, ["id"], {});
+
 	// It should error if the arguments are not valid for the model
 	await findManyWritable(client, "user", ["id"], {
 		// @ts-expect-error

@@ -206,12 +206,17 @@ if (users.length !== new Set(userIds).size) {
 }
 ```
 
-Yates locks the requested rows with `SELECT ... FOR SHARE` and runs Prisma's `findMany` over the permitted IDs in the same transaction. The check leaves rows unchanged. It requires a writable database, a Yates client and a non-null request context.
+Yates locks the requested rows with `SELECT ... FOR NO KEY UPDATE` and runs Prisma's `findMany` over the permitted IDs in the same transaction. The check leaves rows unchanged. It requires a writable database, a Yates client and a non-null request context.
 
 - Use a model whose `id` is a unique `String` stored as PostgreSQL `text` or `varchar`. Native `uuid` columns are unsupported.
 - Each matching ID appears once. Use `orderBy` to sort the results. Prisma filters and pagination apply to the permitted rows.
 - Only the requested model is checked for update access. Related records follow their normal read policies. New values in a later update must still pass the database's write checks.
-- Inside an interactive transaction, pass its transaction client. Other writers may have to wait until that transaction ends.
+- Inside an interactive transaction, pass its transaction client. Failed locks or reads roll back to a savepoint. Successful reads hold locks until the transaction ends, even if earlier middleware then throws. Updates, deletes and other writable checks on those rows wait. Ordinary reads can continue.
+
+Prisma `query` and `result` extensions apply. The helper bypasses `model` overrides of `findMany`. Put soft-delete filters in `where` or a `query` extension.
+
+- **Before Yates**, query extensions see the original arguments and must run the query. Yates trusts their results. Register extensions here if they call the helper on their own transaction.
+- **After Yates**, query extensions see the permitted IDs in `where`. Yates restores that filter if removed. Extensions may filter, sort or edit rows in place. Yates rejects cached rows, copies, repeated objects, changed IDs and recursive helper calls on the same transaction.
 
 ## Configuration
 
@@ -236,6 +241,16 @@ To run Yates in debug mode, use the environment variable `DEBUG=yates`.
 On modern Prisma versions (v7+), nested transactions are supported, so Yates queries executed inside an outer transaction now roll back correctly when the outer transaction fails.
 
 If you intentionally need to bypass Yates/RLS for a request, you can still return `null` from `getContext()`.
+
+### Overlapping queries in a transaction
+
+Yates serializes model queries per interactive transaction to isolate their roles. This disables `findUnique` batching there. Run raw queries separately because they bypass the queue.
+
+For all-or-nothing writes, let errors propagate out of the transaction callback. If you catch an application error and continue, other successful writes can commit. If PostgreSQL aborts the transaction, it discards those writes even if Prisma resolves the callback.
+
+Await nested transactions before continuing outer work, or it can roll back with them. Yates rejects model queries after rollback with Prisma's `P2028`. Raw queries skip this check and can run in the parent after a nested rollback. If a deeper transaction is still open on failure, Prisma rolls back the whole transaction.
+
+Prefer registering query extensions before Yates. Of the standalone queries with a context, only `findManyWritable` runs later extensions. Inside a transaction, later extensions must await all their queries before Yates resets the role and its policies stop applying. Keep the same Yates and Node.js async contexts. Losing context or creating a circular wait between concurrent transactions can leave queries pending past the timeout.
 
 ### Unsupported Prisma Client query features
 
