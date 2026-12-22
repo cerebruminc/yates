@@ -7,6 +7,12 @@ import flatMap from "lodash/flatMap";
 import map from "lodash/map";
 import toPairs from "lodash/toPairs";
 import { Expression, RuntimeDataModel, expressionToSQL } from "./expressions";
+import {
+	FIND_MANY_WRITABLE,
+	createWritableLockQuery,
+} from "./find-many-writable";
+
+export { findManyWritable } from "./find-many-writable";
 
 const VALID_OPERATIONS = ["SELECT", "UPDATE", "INSERT", "DELETE"] as const;
 const SETUP_MANIFEST_VERSION = "1";
@@ -85,6 +91,11 @@ export interface SetupManifest {
 	abilities: SetupManifestAbility[];
 	databaseScope: string;
 	roles: SetupManifestRole[];
+}
+
+interface QueryScope {
+	pgRole: string;
+	settings: Record<string, string | number>;
 }
 
 interface ClientOptions {
@@ -258,6 +269,51 @@ export const sanitizeSlug = (slug: string) =>
 		.toLowerCase()
 		.replace(/-/g, "_")
 		.replace(/[^a-z0-9_]/gi, "");
+
+/** Runs a query as the scoped role in an open transaction, then clears the scope. */
+const runInScope = async <T>(
+	tx: PrismaExecutor,
+	{ pgRole, settings }: QueryScope,
+	run: () => Promise<T>,
+): Promise<T> => {
+	let operationError: unknown;
+	let operationFailed = false;
+	let operationResult: T | undefined;
+
+	try {
+		await tx.$queryRawUnsafe(`SET LOCAL ROLE ${pgRole}`);
+		for (const [key, value] of toPairs(settings)) {
+			await tx.$queryRaw`SELECT set_config(${key}, ${value.toString()}, true);`;
+		}
+
+		operationResult = await run();
+	} catch (error) {
+		operationError = error;
+		operationFailed = true;
+	}
+
+	let cleanupError: unknown;
+	let cleanupFailed = false;
+	try {
+		for (const key of Object.keys(settings)) {
+			await tx.$queryRaw`SELECT set_config(${key}, '', true);`;
+		}
+		await tx.$queryRawUnsafe("RESET ROLE");
+	} catch (error) {
+		cleanupError = error;
+		cleanupFailed = true;
+	}
+
+	if (operationFailed) {
+		throw operationError;
+	}
+
+	if (cleanupFailed) {
+		throw cleanupError;
+	}
+
+	return operationResult as T;
+};
 
 export class Yates {
 	private databaseScope: string | null = null;
@@ -630,9 +686,102 @@ export class Yates {
 		const { txMaxWait = 30000, txTimeout = 30000 } = options;
 
 		const createRoleName = this.createRoleName.bind(this);
+		const runtimeDataModel = this.inspectRunTimeDataModel();
+
+		const getScope = (): QueryScope | null => {
+			const ctx = getContext();
+			if (ctx === null) {
+				return null;
+			}
+
+			const { role, context } = ctx;
+			const pgRole = createRoleName(role);
+			const settings: Record<string, string | number> = {};
+
+			if (context) {
+				for (const k of Object.keys(context)) {
+					if (!k.match(/^[a-z_\.]+$/)) {
+						throw new Error(
+							`Context variable "${k}" contains invalid characters. Context variables must only contain lowercase letters, numbers, periods and underscores.`,
+						);
+					}
+
+					if (
+						typeof context[k] !== "number" &&
+						typeof context[k] !== "string" &&
+						!Array.isArray(context[k])
+					) {
+						throw new Error(
+							`Context variable "${k}" must be a string, number or array. Got ${typeof context[
+								k
+							]}`,
+						);
+					}
+
+					if (Array.isArray(context[k])) {
+						for (const v of context[k] as unknown[]) {
+							if (typeof v !== "string") {
+								throw new Error(
+									`Context variable "${k}" must be an array of strings. Got ${typeof v}`,
+								);
+							}
+						}
+						settings[k] = JSON.stringify(context[k]);
+						continue;
+					}
+
+					settings[k] = context[k] as string | number;
+				}
+			}
+
+			return { pgRole, settings };
+		};
 
 		const client = prisma.$extends({
 			name: "Yates client",
+			// Keep the internal method out of the public client type. Consumers
+			// use the typed helper, including callers that retain PrismaClient.
+			client: {
+				async [FIND_MANY_WRITABLE](
+					this: any,
+					model: string,
+					ids: readonly string[],
+					args: any,
+				): Promise<any> {
+					const scope = getScope();
+					if (scope === null) {
+						throw new Error(
+							"findManyWritable requires a Yates context, but getContext() returned null",
+						);
+					}
+					const lockQuery = createWritableLockQuery(
+						runtimeDataModel,
+						model,
+						ids,
+					);
+
+					return this.$transaction(
+						async (tx: any) => {
+							return runInScope(tx, scope, async () => {
+								const writable: { id: string }[] =
+									await tx.$queryRaw(lockQuery);
+								// Keep the lock and the read in this transaction. Use the
+								// extended delegate so ordinary middleware and selects apply.
+								return tx[model].findMany({
+									...args,
+									where: {
+										AND: [
+											args.where ?? {},
+											{ id: { in: writable.map(({ id }) => id) } },
+										],
+									},
+								});
+							});
+						},
+						{ maxWait: txMaxWait, timeout: txTimeout },
+					);
+				},
+			} as Record<never, never>,
 			query: {
 				$allModels: {
 					async $allOperations(params) {
@@ -643,52 +792,14 @@ export class Yates {
 							return (query as any)(args);
 						}
 
-						const ctx = getContext();
+						const scope = getScope();
 
-						// If ctx is null, the middleware is explicitly skipped
-						if (ctx === null) {
+						// If the context is null, the middleware is explicitly skipped
+						if (scope === null) {
 							return query(args);
 						}
 
-						const { role, context } = ctx;
-						const pgRole = createRoleName(role);
-						const sanitizedContext: Record<string, string | number> = {};
-
-						if (context) {
-							for (const k of Object.keys(context)) {
-								if (!k.match(/^[a-z_\.]+$/)) {
-									throw new Error(
-										`Context variable "${k}" contains invalid characters. Context variables must only contain lowercase letters, numbers, periods and underscores.`,
-									);
-								}
-
-								if (
-									typeof context[k] !== "number" &&
-									typeof context[k] !== "string" &&
-									!Array.isArray(context[k])
-								) {
-									throw new Error(
-										`Context variable "${k}" must be a string, number or array. Got ${typeof context[
-											k
-										]}`,
-									);
-								}
-
-								if (Array.isArray(context[k])) {
-									for (const v of context[k] as unknown[]) {
-										if (typeof v !== "string") {
-											throw new Error(
-												`Context variable "${k}" must be an array of strings. Got ${typeof v}`,
-											);
-										}
-									}
-									sanitizedContext[k] = JSON.stringify(context[k]);
-									continue;
-								}
-
-								sanitizedContext[k] = context[k] as string | number;
-							}
-						}
+						const { pgRole, settings } = scope;
 
 						try {
 							const requestParams = (params as any).__internalParams;
@@ -697,49 +808,13 @@ export class Yates {
 								const txClient = (prisma as any)._createItxClient(
 									requestParams.transaction,
 								);
-								let operationError: unknown;
-								let operationFailed = false;
-								let operationResult: unknown;
-
-								try {
-									await txClient.$queryRawUnsafe(`SET LOCAL ROLE ${pgRole}`);
-									for (const [key, value] of toPairs(sanitizedContext)) {
-										await txClient.$queryRaw`SELECT set_config(${key}, ${value.toString()}, true);`;
-									}
-
-									operationResult = await query(args);
-								} catch (error) {
-									operationError = error;
-									operationFailed = true;
-								}
-
-								let cleanupError: unknown;
-								let cleanupFailed = false;
-								try {
-									for (const key of Object.keys(sanitizedContext)) {
-										await txClient.$queryRaw`SELECT set_config(${key}, '', true);`;
-									}
-									await txClient.$queryRawUnsafe("RESET ROLE");
-								} catch (error) {
-									cleanupError = error;
-									cleanupFailed = true;
-								}
-
-								if (operationFailed) {
-									throw operationError;
-								}
-
-								if (cleanupFailed) {
-									throw cleanupError;
-								}
-
-								return operationResult;
+								return await runInScope(txClient, scope, () => query(args));
 							}
 
 							return await prisma.$transaction(
 								async (tx) => {
 									await tx.$executeRawUnsafe(`SET LOCAL ROLE ${pgRole}`);
-									for (const [key, value] of toPairs(sanitizedContext)) {
+									for (const [key, value] of toPairs(settings)) {
 										await tx.$executeRaw`SELECT set_config(${key}, ${value.toString()}, true);`;
 									}
 

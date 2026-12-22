@@ -190,6 +190,29 @@ const client = await setup({
 
 `txMaxWait` and `txTimeout` apply to transactions that Yates opens for standalone queries. For an explicit interactive transaction, pass `maxWait` and `timeout` to Prisma's `$transaction` call; Yates reuses the caller-owned transaction.
 
+### Reading rows the current role can update
+
+Use `findManyWritable` when a read needs to check both `SELECT` and `UPDATE` policies, for example before signing an upload URL. Pass a Yates client, the model name, a list of IDs and Prisma `findMany` arguments.
+
+```ts
+import { findManyWritable } from "@cerebruminc/yates";
+
+const users = await findManyWritable(client, "user", userIds, {
+  select: { id: true, email: true, posts: { select: { title: true } } },
+});
+
+if (users.length !== new Set(userIds).size) {
+  throw new Error("User not found");
+}
+```
+
+Yates locks the requested rows with `SELECT ... FOR SHARE` and runs Prisma's `findMany` over the permitted IDs in the same transaction. The check leaves rows unchanged. It requires a writable database, a Yates client and a non-null request context.
+
+- Use a model whose `id` is a unique `String` stored as PostgreSQL `text` or `varchar`. Native `uuid` columns are unsupported.
+- Each matching ID appears once. Use `orderBy` to sort the results. Prisma filters and pagination apply to the permitted rows.
+- Only the requested model is checked for update access. Related records follow their normal read policies. New values in a later update must still pass the database's write checks.
+- Inside an interactive transaction, pass its transaction client. Other writers may have to wait until that transaction ends.
+
 ## Configuration
 
 ### Abilities

@@ -1,6 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import _ from "lodash";
-import { setup } from "../../src";
+import { findManyWritable, setup } from "../../src";
 import { createPrismaClient } from "../helpers/prisma-client";
 
 const run = async () => {
@@ -133,4 +133,38 @@ const run = async () => {
 			},
 		}),
 	});
+
+	const client: PrismaClient = createPrismaClient();
+
+	// It should infer the result from select, including relations
+	const users = await findManyWritable(client, "user", ["id"], {
+		where: { email: { contains: "@" } },
+		select: { id: true, posts: { select: { title: true } } },
+	});
+	const title: string = users[0].posts[0].title;
+	// @ts-expect-error
+	users[0].email;
+
+	// It should return every scalar when there is no select
+	const email: string = (await findManyWritable(client, "user", ["id"], {}))[0]
+		.email;
+
+	// It should accept a transaction client
+	await client.$transaction((tx) => findManyWritable(tx, "user", ["id"], {}));
+
+	// It should error if the model is unknown
+	// @ts-expect-error
+	await findManyWritable(client, "unknown", ["id"], {});
+
+	// It should error if the model has no string ID
+	// @ts-expect-error
+	await findManyWritable(client, "post", ["1"], {});
+
+	// It should error if the arguments are not valid for the model
+	await findManyWritable(client, "user", ["id"], {
+		// @ts-expect-error
+		where: { foo: "bar" },
+	});
+
+	return { title, email };
 };
