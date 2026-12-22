@@ -32,9 +32,9 @@ describe("Multi-tenant database tests", () => {
 
 		const _client2 = await setup({
 			prisma: rootClient2 as PrismaClient,
-			getRoles(abilities) {
+			getRoles({ users }: any) {
 				return {
-					[role]: [abilities.User.create, abilities.User.read],
+					[role]: [users.create, users.read],
 				};
 			},
 			getContext: () => ({

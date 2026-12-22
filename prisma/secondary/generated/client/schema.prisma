@@ -10,11 +10,13 @@ generator client {
 }
 
 model User {
-  id        String   @id @default(uuid())
+  id        String   @id @default(uuid()) @map("user_id")
   createdAt DateTime @default(now())
   email     String   @unique
   name      String?
   posts     Post[]
+
+  @@map("users")
 }
 
 model Post {
