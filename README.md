@@ -17,6 +17,8 @@
 
 Yates is a module for implementing role-based access control with Prisma. It is designed to be used with the [Prisma Client](https://www.prisma.io/docs/reference/tools-and-interfaces/prisma-client) and [PostgreSQL](https://www.postgresql.org/). It uses PostgreSQL's [Row Level Security](https://www.postgresql.org/docs/9.5/ddl-rowsecurity.html) feature to provide a simple and secure way to implement role-based access control. This feature allows you to define complex access control rules and have them apply to all of your Prisma queries automatically.
 
+**[How Yates works](./docs/how-yates-works.md)** follows two files through an upload permission check and shows when Prisma can fetch them together.
+
 ## Prerequisites
 
 Yates now targets **Prisma 7+**.
