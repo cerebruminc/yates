@@ -244,7 +244,11 @@ If you intentionally need to bypass Yates/RLS for a request, you can still retur
 
 ### Overlapping queries in a transaction
 
-Yates serializes model queries per interactive transaction to isolate their roles. This disables `findUnique` batching there. Run raw queries separately because they bypass the queue.
+Inside an interactive transaction, concurrent reads that reach Yates together with the same role, settings and savepoint share one scope. Prisma can batch compatible `findUnique` and `findUniqueOrThrow` calls, including fluent relation lookups. Yates waits for every read in the group to settle before resetting the role, even when one fails. Each caller receives its own result or error. When PostgreSQL aborts the transaction, affected reads report the original error. Yates runs reads that Prisma skipped individually under the same scope.
+
+Writes, `findManyWritable`, savepoint operations and scope changes (including switching to or from bypass) separate groups. Yates runs reads handled by a later query extension one at a time so the extension can write or open a savepoint. Register extensions before Yates to retain batching. Prisma query event listeners inside a shared read cannot write or open a nested transaction on that connection. Run raw queries separately because they bypass the queue.
+
+This does not combine standalone calls into a transaction. To compare both paths, run the [read benchmark](benchmarks/README.md).
 
 For all-or-nothing writes, let errors propagate out of the transaction callback. If you catch an application error and continue, other successful writes can commit. If PostgreSQL aborts the transaction, it discards those writes even if Prisma resolves the callback.
 

@@ -1,7 +1,10 @@
 import * as crypto from "crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
-import { PrismaClientKnownRequestError } from "@prisma/client/runtime/client";
-import { AsyncLocalStorage } from "async_hooks";
+import {
+	PrismaClientKnownRequestError,
+	PrismaClientValidationError,
+} from "@prisma/client/runtime/client";
+import { AsyncLocalStorage, AsyncResource } from "async_hooks";
 import logger from "debug";
 import cloneDeep from "lodash/cloneDeep";
 import difference from "lodash/difference";
@@ -324,6 +327,7 @@ interface ActiveQuery {
 	transactionId: string;
 	scope: QueryScope | null;
 	ended: boolean;
+	shared: boolean;
 }
 
 /**
@@ -357,6 +361,7 @@ const enqueue = async <T>(
 	operation: () => Promise<T>,
 ): Promise<T> => {
 	const transactionId = transaction.id;
+	pendingReads.delete(transactionId);
 	const run = async () => {
 		if (transaction[IS_ROLLED_BACK]?.()) {
 			// Prisma can't tell that a savepoint is gone. Report it the way that
@@ -414,41 +419,150 @@ const queueSavepoints = (client: any, parent?: InteractiveTransaction) => {
 					}
 				);
 			};
+			if (parent && findActiveQuery(parent.id)?.shared)
+				throw new Error(
+					"Cannot start a savepoint inside a shared Yates read group",
+				);
 			return parent ? enqueue(parent, run) : run();
 		},
 	};
 };
 
+const readOperations = new Set([
+	"findUnique",
+	"findUniqueOrThrow",
+	"findFirst",
+	"findFirstOrThrow",
+	"findMany",
+	"count",
+	"aggregate",
+	"groupBy",
+]);
+
 /**
- * Runs the queries on an interactive transaction one at a time. The role and
- * settings belong to the connection, so overlapping queries would clear each
- * other's scope part-way through.
+ * Prisma stops a batch when one of its reads fails, then resolves the reads that
+ * it skipped with `undefined`. No read returns that. Invalid arguments in one
+ * read reject the whole batch before any of it runs.
  */
+const wasNotRun = (result: PromiseSettledResult<unknown>) =>
+	result.status === "fulfilled"
+		? result.value === undefined
+		: result.reason instanceof PrismaClientValidationError;
+
+/** Finds the PostgreSQL error code in either form that Prisma reports it. */
+const getSqlState = (error: any): string | undefined =>
+	(error?.meta?.driverAdapterError ?? error)?.cause?.originalCode;
+
+/** An earlier statement failed, so PostgreSQL refuses this one. */
+const TRANSACTION_ABORTED = "25P02";
+
+/**
+ * Decides what each caller in a group receives. Once a statement aborts the
+ * transaction, the rest of a sibling's read and the scope cleanup fail too.
+ * Give those callers the error that caused it, or `Promise.all` could report
+ * the consequence instead, depending on the order of the reads.
+ */
+const settleGroup = (
+	results: PromiseSettledResult<unknown>[],
+	cleanup: PromiseSettledResult<unknown>,
+) => {
+	const cause = results.find((result) => {
+		const code =
+			result.status === "rejected" ? getSqlState(result.reason) : undefined;
+		return code && code !== TRANSACTION_ABORTED;
+	});
+	if (!cause && cleanup.status === "fulfilled") return results;
+	return results.map((result) => {
+		if (result.status === "rejected") {
+			const isConsequence = getSqlState(result.reason) === TRANSACTION_ABORTED;
+			return (isConsequence && cause) || result;
+		}
+		// Never report success when the scope cleanup failed.
+		return cleanup.status === "rejected" ? cause ?? cleanup : result;
+	});
+};
+
+interface ReadGroup {
+	scope: QueryScope | null;
+	savepoint: InteractiveTransaction[typeof IS_ROLLED_BACK];
+	queries: Array<() => Promise<unknown>>;
+	results: Promise<PromiseSettledResult<unknown>[]>;
+}
+
+// Only the queue tail can admit another read. A write or savepoint closes it
+// synchronously, even if the earlier work hasn't reached PostgreSQL yet.
+const pendingReads = new Map<string, ReadGroup>();
+
 const runSerialized = async <T>(
 	tx: PrismaExecutor,
 	transaction: InteractiveTransaction,
 	scope: QueryScope | null,
+	shareable: boolean,
 	query: () => Promise<T>,
 ): Promise<T> => {
-	const outer = findActiveQuery(transaction.id);
+	const { id } = transaction;
+	const outer = findActiveQuery(id);
 	if (outer && !isEqual(scope, outer.scope)) {
 		throw new Error(
 			"An extension applied after Yates can't query its own transaction with a different context",
 		);
 	}
+	if (outer) {
+		if (outer.shared && !shareable)
+			throw new Error("Cannot write inside a shared Yates read group");
+		return enqueue(transaction, query);
+	}
 
-	return enqueue(transaction, async () => {
-		if (outer) {
-			return query();
-		}
-		const active = { transactionId: transaction.id, scope, ended: false };
+	const run = async (shared: boolean) => {
+		const active = { transactionId: id, scope, ended: false, shared };
 		const parents = activeQueries.getStore()?.filter((q) => !q.ended) ?? [];
-		const run = () =>
-			activeQueries.run([...parents, active], query).finally(() => {
-				active.ended = true;
-			});
-		return scope ? runInScope(tx, scope, run) : run();
-	});
+		try {
+			return await activeQueries.run([...parents, active], query);
+		} finally {
+			active.ended = true;
+		}
+	};
+	if (!shareable)
+		return enqueue(transaction, () =>
+			scope ? runInScope(tx, scope, () => run(false)) : run(false),
+		);
+
+	// The rollback predicate identifies the exact nested transaction, unlike id.
+	const savepoint = transaction[IS_ROLLED_BACK];
+	let group = pendingReads.get(id);
+	if (!group || group.savepoint !== savepoint || !isEqual(group.scope, scope)) {
+		const queries: ReadGroup["queries"] = [];
+		// Close admission before the queue runs, even if the transaction is busy.
+		queueMicrotask(() => {
+			if (pendingReads.get(id) === group) pendingReads.delete(id);
+		});
+		const results = enqueue(transaction, async () => {
+			// A rejection must not reset the role while siblings are still reading.
+			let settled: PromiseSettledResult<unknown>[] | undefined;
+			const dispatch = async () => {
+				settled = await Promise.allSettled(queries.map((start) => start()));
+				if (settled.length === 1) return;
+				// On its own, each of these gets its own result or error.
+				for (const [i, result] of settled.entries())
+					if (wasNotRun(result))
+						[settled[i]] = await Promise.allSettled([queries[i]()]);
+			};
+			const [cleanup] = await Promise.allSettled([
+				scope ? runInScope(tx, scope, dispatch) : dispatch(),
+			]);
+			if (settled) return settleGroup(settled, cleanup);
+			throw (cleanup as PromiseRejectedResult).reason;
+		});
+		group = { scope, savepoint, queries, results };
+		pendingReads.set(id, group);
+	}
+	const { queries, results } = group;
+	// Each resolver has its own async context, even for identical SQL settings.
+	const index =
+		queries.push(AsyncResource.bind(() => run(queries.length > 1))) - 1;
+	const result = (await results)[index];
+	if (result.status === "rejected") throw result.reason;
+	return result.value as T;
 };
 
 export class Yates {
@@ -914,6 +1028,8 @@ export class Yates {
 
 					// Mark the request so the Yates query extension can lock the rows
 					// and add the permitted IDs once, after earlier query extensions.
+					// Start immediately: awaiting a lazy thenable would let later reads
+					// join the group before this writable check reaches the queue.
 					const rows = await this._createPrismaPromise((transaction: unknown) =>
 						this._request({
 							action: "findMany",
@@ -925,7 +1041,7 @@ export class Yates {
 							transaction,
 							[WRITABLE_READ]: read,
 						}),
-					);
+					).then();
 					if (!read.locked) {
 						throw new Error(
 							"findManyWritable: a query extension returned rows without checking them",
@@ -936,7 +1052,7 @@ export class Yates {
 			} as Record<never, never>,
 			query: {
 				$allModels: {
-					async $allOperations(params) {
+					$allOperations: async function runOperation(params) {
 						const { model, args, query, operation } = params;
 						if (!model) {
 							// If the model is not defined, we can't apply RLS
@@ -949,7 +1065,7 @@ export class Yates {
 						const read = requestParams?.[WRITABLE_READ];
 						const scope: QueryScope | null = read ? read.scope : getScope();
 
-						const runInTransaction = (transaction: any) => {
+						const runInTransaction = (transaction: InteractiveTransaction) => {
 							if (read && findActiveQuery(transaction.id)) {
 								// Its savepoint could undo queries that the extension overlaps
 								throw new Error(
@@ -964,10 +1080,23 @@ export class Yates {
 								requestParams.args = request.args;
 								return rows;
 							};
-							return runSerialized(txClient, transaction, scope, async () =>
-								read
-									? lockAndRead(txClient, read, args, findRows)
-									: query(args),
+							// An extension applied after Yates can write or open a savepoint
+							// inside this read, so siblings must not share its connection.
+							const shareable =
+								!read &&
+								readOperations.has(operation) &&
+								transaction[OPENED_BY]?._extensions
+									?.getAllQueryCallbacks?.(requestParams.jsModelName, operation)
+									?.at(-1) === runOperation;
+							return runSerialized(
+								txClient,
+								transaction,
+								scope,
+								shareable,
+								async () =>
+									read
+										? lockAndRead(txClient, read, args, findRows)
+										: query(args),
 							);
 						};
 
