@@ -1,5 +1,17 @@
 # Changelog
 
+## [5.1.1](https://github.com/cerebruminc/yates/compare/v5.1.0...v5.1.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* isolate Yates queries and rollbacks on shared transactions ([2403c39](https://github.com/cerebruminc/yates/commit/2403c3970549bfd0f782a745fa550e35754ead74))
+
+
+### Performance Improvements
+
+* preserve Prisma batching for same-scope transaction reads ([38b8b20](https://github.com/cerebruminc/yates/commit/38b8b20d78ce459803ec8fddf3b530e7294f67a1))
+
 ## [5.1.0](https://github.com/cerebruminc/yates/compare/v5.0.0...v5.1.0) (2026-12-22)
 
 
