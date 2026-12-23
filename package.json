@@ -1,6 +1,6 @@
 {
 	"name": "@cerebruminc/yates",
-	"version": "5.1.0",
+	"version": "5.1.1",
 	"description": "Role based access control for Prisma Apps",
 	"repository": {
 		"type": "git",
