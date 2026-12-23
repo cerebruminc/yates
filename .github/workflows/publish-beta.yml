@@ -18,8 +18,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     # Only run this job if the PR is from a trusted collaborator (i.e. not a fork).
-    # ci/publish-5.1.1 publishes the already-cut 5.1.1 release instead of a beta.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref != 'ci/publish-5.1.1'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       id-token: write
@@ -74,9 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     # push: release-please called this workflow after creating a release.
     # workflow_dispatch: manual republish from master.
-    # pull_request on ci/publish-5.1.1: one-shot for the release that
-    # already exists on GitHub but never made it to npm.
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && inputs.publish == true) || (github.event_name == 'pull_request' && github.head_ref == 'ci/publish-5.1.1' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && inputs.publish == true)
     permissions:
       contents: read
       id-token: write
@@ -99,11 +96,6 @@ jobs:
         run: |
           echo "Refusing to publish from ${{ github.ref }}"
           exit 1
-
-      - name: Publish only 5.1.1 from the one-shot branch
-        if: github.head_ref == 'ci/publish-5.1.1'
-        run: |
-          node -e "const v=require('./package.json').version; if (v !== '5.1.1') { console.error('refusing to publish ' + v); process.exit(1); }"
 
       - name: Publish package
         run: npm publish --access public --tag latest
