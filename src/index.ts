@@ -23,7 +23,8 @@ import {
 export { findManyWritable } from "./find-many-writable";
 
 const VALID_OPERATIONS = ["SELECT", "UPDATE", "INSERT", "DELETE"] as const;
-const SETUP_MANIFEST_VERSION = "1";
+// Reconcile once to restore shared policies removed by version 1 migrations.
+const SETUP_MANIFEST_VERSION = "2";
 const YATES_VERSION = require("../package.json").version as string;
 
 const debug = logger("yates");
@@ -1566,6 +1567,9 @@ export class Yates {
 			}
 		}
 
+		const grantedAbilities = new Set<string>();
+		const revokedAbilities = new Set<string>();
+
 		// For each of the given roles, create a role in the database and grant it the relevant permissions.
 		// By defining each permission as a seperate role, we can GRANT them to the user role here, re-using them.
 		// It's not possible to dynamically GRANT these to a shared user role, as the GRANT is not isolated per transaction and leads to broken permissions.
@@ -1621,6 +1625,8 @@ export class Yates {
 				`);
 			await prisma.$queryRawUnsafe(`GRANT ${rlsRoles.join(", ")} TO ${role}`);
 
+			for (const name of rlsRoles) grantedAbilities.add(name);
+
 			// Cleanup any old roles that aren't included in the new roles
 			const userRoles: Array<{ oid: number; rolename: string }> =
 				await prisma.$queryRawUnsafe(`
@@ -1644,29 +1650,36 @@ export class Yates {
 				await prisma.$executeRawUnsafe(
 					`REVOKE ${oldRoles.join(", ")} FROM ${role}`,
 				);
-				const policies = await prisma.$queryRawUnsafe<
-					Array<{ policyname: string; tablename: string }>
-				>(
-					`SELECT
-						policyname::text as policyname,
-						tablename::text as tablename
-					FROM pg_catalog.pg_policies
-					WHERE policyname IN (${oldRoles.map((or) => `'${or}'`).join(", ")})`,
-				);
-				for (const oldPolicy of policies) {
-					await prisma.$executeRawUnsafe(
-						`DROP POLICY ${oldPolicy.policyname} ON "${oldPolicy.tablename}"`,
-					);
-				}
-
-				debug("Revoked old rows from ability table", oldRoles.join(", "));
-				await prisma.$executeRawUnsafe(
-					`DELETE FROM _yates._yates_abilities WHERE ability_policy_name IN (${oldRoles
-						.map((or) => `'${or}'`)
-						.join(", ")})`,
-				);
+				for (const name of oldRoles) revokedAbilities.add(name);
 			}
 		}
+
+		// An ability can be shared or move between roles in this migration.
+		// Revoke each membership above, but only retire policies after all grants.
+		const retired = [...revokedAbilities].filter(
+			(name) => !grantedAbilities.has(name),
+		);
+		if (!retired.length) return;
+
+		const policies = await prisma.$queryRawUnsafe<
+			Array<{ policyname: string; tablename: string }>
+		>(
+			`SELECT policyname::text, tablename::text
+			FROM pg_catalog.pg_policies
+			WHERE schemaname = 'public' AND policyname = ANY($1::text[])`,
+			retired,
+		);
+		for (const { policyname, tablename } of policies) {
+			await prisma.$executeRawUnsafe(
+				`DROP POLICY ${this.quoteIdentifier(
+					policyname,
+				)} ON "public".${this.quoteIdentifier(tablename)}`,
+			);
+		}
+		await prisma.$executeRawUnsafe(
+			"DELETE FROM _yates._yates_abilities WHERE ability_policy_name = ANY($1::text[])",
+			retired,
+		);
 	};
 
 	inspectDBRoles = async (role: string) => {

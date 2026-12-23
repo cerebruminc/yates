@@ -142,7 +142,7 @@ describe("setup manifest", () => {
 			expect.any(String),
 			"test:public",
 			"manifest-hash",
-			"1",
+			"2",
 			YATES_VERSION,
 			"yates",
 			null,

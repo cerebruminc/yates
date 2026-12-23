@@ -53,6 +53,8 @@ For production deployments, prefer the explicit migration/runtime APIs instead o
 
 The older `setup(...)` API remains backwards compatible and still performs migration before returning a runtime client, but long-running app processes should avoid it so stale pods cannot downgrade database policies.
 
+When upgrading to setup manifest version 2, run `migrateYates(...)` before starting the new runtime, even if the grants are unchanged. It reconciles once to restore shared policies and their metadata that older migrations could delete. Deploy the upgrade before changing grants. A rollback runs the target build's migration code, so use a build with the fix as the rollback target.
+
 A consumer app can add a deployment-only migration script like this:
 
 ```ts
