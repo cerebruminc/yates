@@ -750,7 +750,10 @@ describe("nested transactions", () => {
 					).rejects.toMatchObject({ code: "P2025" });
 					// The late write must not set its role before Yates rejects it
 					expect(await getCurrentUser(outer)).toEqual(roleBefore);
-					await expect(lateWrite).rejects.toThrow("was rolled back");
+					await expect(lateWrite).rejects.toMatchObject({
+						code: "P2028",
+						message: expect.stringContaining("was rolled back"),
+					});
 
 					await createAccount(outer, after);
 				});
@@ -758,6 +761,33 @@ describe("nested transactions", () => {
 				expect(await findEmails([queued, sibling, late, after])).toEqual([
 					after,
 				]);
+			},
+		);
+
+		it.each(contexts)(
+			"should report a query after a top-level rollback the way Prisma does with %s",
+			async (_name, scoped) => {
+				for (const client of [
+					await createAccountClient(scoped),
+					createPrismaClient(),
+				]) {
+					let late: Prisma.TransactionClient | undefined;
+					await expect(
+						client.$transaction(async (tx) => {
+							late = tx;
+							throw new Error("failed");
+						}),
+					).rejects.toThrow("failed");
+					const error = await late?.account.count().catch((e) => e);
+					expect(error).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+					expect(error).toMatchObject({
+						code: "P2028",
+						clientVersion: Prisma.prismaVersion.client,
+						message: expect.stringMatching(
+							/Transaction already closed: .* cannot be executed on a transaction that was rolled back/,
+						),
+					});
+				}
 			},
 		);
 

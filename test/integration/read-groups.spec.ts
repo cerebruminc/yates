@@ -29,7 +29,10 @@ const fixture = async () => {
 				visible: {
 					description: "Everyone except one user",
 					operation: "SELECT",
-					expression: `id <> current_setting('test.hidden', true)`,
+					expression: `id <> current_setting('test.hidden', true) AND (
+						id IS DISTINCT FROM current_setting('test.slow', true)
+						OR pg_sleep(5)::text = ''
+					)`,
 				},
 			},
 		},
@@ -46,7 +49,7 @@ const fixture = async () => {
 				  },
 	});
 	sql.length = 0;
-	return { client, request, sql, ids };
+	return { client, prisma, request, sql, ids };
 };
 
 describe("interactive read groups", () => {
@@ -76,41 +79,53 @@ describe("interactive read groups", () => {
 			);
 		},
 	);
-	it("keeps each caller's async context and separates changing settings and bypass", async () => {
-		const { client, request, ids, sql } = await fixture();
-		const seen: string[] = [];
-		const extended = client.$extends({
-			query: {
-				user: {
-					async findUnique({ args, query }) {
-						seen.push(request.getStore()?.tag ?? "bypass");
-						return query(args);
+	it.each([
+		["shares a scope between adjacent reads", false, 3],
+		["runs each read alone with a later extension", true, 4],
+	])(
+		"separates changing settings and bypass: %s",
+		async (_name, extend, roles) => {
+			const { client, request, ids, sql } = await fixture();
+			const seen: string[] = [];
+			const extended = client.$extends({
+				query: {
+					user: {
+						async findUnique({ args, query }) {
+							seen.push(request.getStore()?.tag ?? "bypass");
+							return query(args);
+						},
 					},
 				},
-			},
-		});
-		const rows = await extended.$transaction((tx) => {
-			const read = (hidden: string | null, tag: string) =>
-				request.run(
-					hidden ? { hidden, tag } : null,
-					async () =>
-						await tx.user.findUnique({
-							where: { id: ids[0] },
-							select: { id: true },
-						}),
-				);
-			return Promise.all([
-				read(ids[0], "first"),
-				read(ids[0], "second"),
-				read(ids[1], "other"),
-				read(null, ""),
-				read(ids[0], "last"),
-			]);
-		});
-		expect(seen).toEqual(["first", "second", "other", "bypass", "last"]);
-		expect(rows).toEqual([null, null, { id: ids[0] }, { id: ids[0] }, null]);
-		expect(sql.filter((s) => s.includes("SET LOCAL ROLE")).length).toBe(3);
-	});
+			});
+			const reader = extend ? extended : client;
+			const rows = await reader.$transaction((tx) => {
+				const read = (hidden: string | null, tag: string) =>
+					request.run(
+						hidden ? { hidden, tag } : null,
+						async () =>
+							await tx.user.findUnique({
+								where: { id: ids[0] },
+								select: { id: true },
+							}),
+					);
+				return Promise.all([
+					read(ids[0], "first"),
+					read(ids[0], "second"),
+					read(ids[1], "other"),
+					read(null, ""),
+					read(ids[0], "last"),
+				]);
+			});
+			// Each extension call keeps its caller's async context
+			expect(seen).toEqual(
+				extend ? ["first", "second", "other", "bypass", "last"] : [],
+			);
+			expect(rows).toEqual([null, null, { id: ids[0] }, { id: ids[0] }, null]);
+			expect(sql.filter((s) => s.includes("SET LOCAL ROLE")).length).toBe(
+				roles,
+			);
+		},
+	);
 	it("separates roles even when their settings match", async () => {
 		const { client, ids, request } = await fixture();
 		const result = await client.$transaction((tx) => {
@@ -148,52 +163,194 @@ describe("interactive read groups", () => {
 			1,
 		);
 	});
-	it("rejects reentrant writes and savepoints while sharing a scope", async () => {
-		const { client, ids } = await fixture();
-		let enter: () => Promise<unknown>;
+	it("lets a later extension write and open savepoints during concurrent reads", async () => {
+		const { client, ids, sql } = await fixture();
+		const [discarded, kept, plain] = ids;
+		const update = (tx: any, id: string) =>
+			tx.user.update({ where: { id }, data: { name: "after" } });
+		let transaction: any;
 		const extended = client.$extends({
 			query: {
 				user: {
 					async findUnique({ args, query }) {
-						if (args.where.id === ids[0]) await enter();
-						return query(args);
+						const row = await query(args);
+						if (args.where.id === kept) {
+							await update(transaction, kept);
+						} else {
+							// Rolling back this savepoint must leave the sibling's write intact.
+							await expect(
+								transaction.$transaction(async (nested: any) => {
+									await update(nested, discarded);
+									throw new Error("discard");
+								}),
+							).rejects.toThrow("discard");
+						}
+						return row;
 					},
 				},
 			},
 		});
-		await extended.$transaction(async (tx) => {
-			for (const operation of [
-				() =>
-					tx.user.update({ where: { id: ids[0] }, data: { name: "changed" } }),
-				() => tx.$transaction(async () => {}),
-			]) {
-				enter = operation;
-				const results = await Promise.allSettled(
-					ids.slice(0, 2).map((id) => tx.user.findUnique({ where: { id } })),
-				);
-				expect(results[0]).toMatchObject({
-					status: "rejected",
-					reason: {
-						message: expect.stringContaining("shared Yates read group"),
-					},
-				});
-				expect(results[1]).toMatchObject({
-					status: "fulfilled",
-					value: { id: ids[1] },
-				});
-			}
+		const names = await extended.$transaction(async (tx) => {
+			transaction = tx;
+			const read = (id: string) => tx.user.findUnique({ where: { id } });
+			const rows = await Promise.all([read(discarded), read(kept)]);
+			// An operation that the extension doesn't handle still shares a scope
+			sql.length = 0;
+			await Promise.all(
+				[1, 2].map(() => tx.user.findMany({ where: { id: plain } })),
+			);
+			return rows.map((row) => row?.name);
 		});
+		expect(names).toEqual(["before", "before"]);
+		expect(sql.filter((s) => s.includes("SET LOCAL ROLE"))).toHaveLength(1);
+		const saved = await Promise.all(
+			[discarded, kept].map((id) => client.user.findUnique({ where: { id } })),
+		);
+		expect(saved.map((row) => row?.name)).toEqual(["before", "after"]);
 	});
-	it("retains the original database error when scope cleanup also fails", async () => {
+	it.each([
+		[
+			"write",
+			(tx: any, id: string) =>
+				tx.user.update({ where: { id }, data: { name: "changed" } }),
+		],
+		["savepoint", (tx: any) => tx.$transaction(async () => {})],
+	])("still rejects a %s from inside a shared scope", async (_name, enter) => {
+		const { client, prisma, ids } = await fixture();
+		let transaction: any;
+		let entered: Promise<unknown> | undefined;
+		// Yates can't see a query listener, but it runs inside the read
+		(prisma as any).$on("query", ({ query }: { query: string }) => {
+			if (transaction && !entered && query.includes('FROM "public"."User"'))
+				entered = enter(transaction, ids[0]).catch((error: Error) => error);
+		});
+		const rows = await client.$transaction(async (tx) => {
+			transaction = tx;
+			return Promise.all(
+				ids
+					.slice(0, 2)
+					.map((id) =>
+						tx.user.findMany({ where: { id }, select: { id: true } }),
+					),
+			);
+		});
+		expect(rows).toEqual([[{ id: ids[0] }], [{ id: ids[1] }]]);
+		expect(await entered).toMatchObject({
+			message: expect.stringContaining("shared Yates read group"),
+		});
+		const row = await client.user.findUnique({ where: { id: ids[0] } });
+		expect(row?.name).toBe("before");
+	});
+	describe.each([
+		["an invalid value", "\0", /invalid byte sequence/],
+		["a statement timeout", undefined, /statement timeout/],
+	])("when %s aborts the transaction", (_name, invalid, message) => {
+		it.each([0, 1, 2])(
+			"reports that error to every caller from position %i",
+			async (position) => {
+				const { client, ids } = await fixture();
+				const [id, slow] = ids;
+				const read = <T>(settle: (reads: Promise<unknown>[]) => Promise<T>) =>
+					client.$transaction(async (tx) => {
+						await tx.$executeRaw`SELECT
+							set_config('test.slow', ${slow}, true),
+							set_config('statement_timeout', '500ms', true)`;
+						const reads: Promise<unknown>[] = [
+							tx.user.findUnique({ where: { id } }),
+							// Its second statement runs after the other reads start
+							tx.user.findUnique({ where: { id }, include: { posts: true } }),
+						];
+						const failure = tx.user.findMany({
+							where: { id: invalid ?? slow },
+						});
+						reads.splice(position, 0, failure);
+						return settle(reads);
+					});
+
+				await expect(read((reads) => Promise.all(reads))).rejects.toThrow(
+					message,
+				);
+				const results = await read((reads) => Promise.allSettled(reads));
+				expect(results).toHaveLength(3);
+				for (const result of results)
+					expect(result).toMatchObject({
+						status: "rejected",
+						reason: { message: expect.stringMatching(message) },
+					});
+			},
+		);
+	});
+	it.each([true, false])(
+		"doesn't blame an unrelated failure for the abort with scope enabled: %s",
+		async (scoped) => {
+			const { client, request, ids } = await fixture();
+			const results = await request.run(
+				scoped ? { hidden: ids[99] } : null,
+				() =>
+					client.$transaction((tx) =>
+						Promise.allSettled([
+							tx.user.findUniqueOrThrow({ where: { id: uuid() } }),
+							tx.user.findMany({ where: { id: "\0" } }),
+							tx.user.findMany({ where: { id: ids[0] } }),
+						]),
+					),
+			);
+			const failure = {
+				status: "rejected",
+				reason: { message: expect.stringMatching(/invalid byte sequence/) },
+			};
+			expect(results).toMatchObject([
+				{ status: "rejected", reason: { code: "P2025" } },
+				failure,
+				failure,
+			]);
+		},
+	);
+	it.each([true, false])(
+		"runs the reads that Prisma skips when another one fails with scope enabled: %s",
+		async (scoped) => {
+			const { client, request, ids, sql } = await fixture();
+			const [id, hidden] = ids;
+			const select = { id: true };
+			const results = await request.run(scoped ? { hidden } : null, () =>
+				client.$transaction((tx) =>
+					Promise.allSettled([
+						tx.user.findFirstOrThrow({ where: { id: uuid() } }),
+						tx.user.findMany({ where: { id }, select }),
+						tx.user.findMany({ where: { id: hidden }, select }),
+						tx.user.count({ where: { id } }),
+						tx.user.findUniqueOrThrow({ where: { id: uuid() } }).posts(),
+						tx.user.findUniqueOrThrow({ where: { id } }).posts(),
+					]),
+				),
+			);
+			const missing = { status: "rejected", reason: { code: "P2025" } };
+			expect(results).toMatchObject([
+				missing,
+				{ status: "fulfilled", value: [{ id }] },
+				{ status: "fulfilled", value: scoped ? [] : [{ id: hidden }] },
+				{ status: "fulfilled", value: 1 },
+				missing,
+				{ status: "fulfilled", value: [] },
+			]);
+			expect(sql.filter((s) => s.includes("SET LOCAL ROLE"))).toHaveLength(
+				scoped ? 1 : 0,
+			);
+		},
+	);
+	it("keeps invalid arguments from failing the other reads", async () => {
 		const { client, ids } = await fixture();
-		await expect(
-			client.$transaction((tx) =>
-				Promise.all([
-					tx.user.findMany({ where: { id: "\0" } }),
-					tx.user.findUnique({ where: { id: ids[1] } }),
-				]),
-			),
-		).rejects.toThrow(/invalid byte/i);
+		const where = { id: ids[0] };
+		const results = await client.$transaction((tx) =>
+			Promise.allSettled([
+				tx.user.findMany({ where: { unknown: 1 } as any }),
+				tx.user.findMany({ where, select: { id: true } }),
+			]),
+		);
+		expect(results).toMatchObject([
+			{ status: "rejected", reason: { name: "PrismaClientValidationError" } },
+			{ status: "fulfilled", value: [where] },
+		]);
 	});
 	it("rolls back a nested write after grouped reads without undoing the parent", async () => {
 		const { client, ids, sql } = await fixture();
@@ -252,28 +409,25 @@ describe("interactive read groups", () => {
 			expect(sql.filter((s) => s.includes("SET LOCAL ROLE")).length).toBe(3);
 		});
 	});
-	it("waits for a delayed restricted read before cleanup even when a sibling rejects", async () => {
+	it("waits for a sibling's later statements before cleanup when a read rejects", async () => {
 		const { client, ids, sql } = await fixture();
-		const extended = client.$extends({
-			query: {
-				user: {
-					async findUnique({ args, query }) {
-						if (args.where.id === ids[0]) throw new Error("early failure");
-						await new Promise((resolve) => setImmediate(resolve));
-						return query(args);
-					},
-				},
-			},
-		});
-		const results = await extended.$transaction((tx) =>
-			Promise.allSettled(
-				[ids[0], ids[99]].map((id) => tx.user.findUnique({ where: { id } })),
-			),
+		const results = await client.$transaction((tx) =>
+			Promise.allSettled([
+				tx.user.findUniqueOrThrow({ where: { id: uuid() } }),
+				tx.user.findMany({
+					where: { id: ids[0] },
+					select: { id: true, posts: true },
+				}),
+			]),
 		);
-		expect(results).toEqual([
-			{ status: "rejected", reason: new Error("early failure") },
-			{ status: "fulfilled", value: null },
+		expect(results).toMatchObject([
+			{ status: "rejected", reason: { code: "P2025" } },
+			{ status: "fulfilled", value: [{ id: ids[0], posts: [] }] },
 		]);
-		expect(sql.filter((s) => s.includes("RESET ROLE")).length).toBe(1);
+		const resets = sql.flatMap((s, i) => (s.includes("RESET ROLE") ? [i] : []));
+		const relation = sql.findIndex((s) => s.includes('FROM "public"."Post"'));
+		expect(relation).toBeGreaterThan(-1);
+		expect(resets).toEqual([expect.any(Number)]);
+		expect(resets[0]).toBeGreaterThan(relation);
 	});
 });

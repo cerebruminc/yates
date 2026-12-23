@@ -244,13 +244,15 @@ If you intentionally need to bypass Yates/RLS for a request, you can still retur
 
 ### Overlapping queries in a transaction
 
-Inside an interactive transaction, concurrent reads that reach Yates together with the same role, settings and savepoint share one scope. Prisma can batch compatible `findUnique` and `findUniqueOrThrow` calls, including fluent relation lookups. Yates waits for every read in the group to settle before resetting the role, even when one fails. Each caller receives its own result or error.
+Inside an interactive transaction, concurrent reads that reach Yates together with the same role, settings and savepoint share one scope. Prisma can batch compatible `findUnique` and `findUniqueOrThrow` calls, including fluent relation lookups. Yates waits for every read in the group to settle before resetting the role, even when one fails. Each caller receives its own result or error. When PostgreSQL aborts the transaction, affected reads report the original error. Yates runs reads that Prisma skipped individually under the same scope.
 
-Writes, `findManyWritable`, savepoint operations and scope changes (including switching to or from bypass) separate groups. A query extension running inside a shared read group cannot write or open a nested transaction on that connection. Run those operations outside the group. Run raw queries separately because they bypass the queue.
+Writes, `findManyWritable`, savepoint operations and scope changes (including switching to or from bypass) separate groups. Yates runs reads handled by a later query extension one at a time so the extension can write or open a savepoint. Register extensions before Yates to retain batching. Prisma query event listeners inside a shared read cannot write or open a nested transaction on that connection. Run raw queries separately because they bypass the queue.
 
 This does not combine standalone calls into a transaction. To compare both paths, run the [read benchmark](benchmarks/README.md).
 
-Await nested transactions before continuing outer work, or it can roll back with them. Yates rejects late queries after rollback. If a deeper transaction is still open on failure, Prisma rolls back the whole transaction.
+For all-or-nothing writes, let errors propagate out of the transaction callback. If you catch an application error and continue, other successful writes can commit. If PostgreSQL aborts the transaction, it discards those writes even if Prisma resolves the callback.
+
+Await nested transactions before continuing outer work, or it can roll back with them. Yates rejects model queries after rollback with Prisma's `P2028`. Raw queries skip this check and can run in the parent after a nested rollback. If a deeper transaction is still open on failure, Prisma rolls back the whole transaction.
 
 Prefer registering query extensions before Yates. Of the standalone queries with a context, only `findManyWritable` runs later extensions. Inside a transaction, later extensions must await all their queries before Yates resets the role and its policies stop applying. Keep the same Yates and Node.js async contexts. Losing context or creating a circular wait between concurrent transactions can leave queries pending past the timeout.
 

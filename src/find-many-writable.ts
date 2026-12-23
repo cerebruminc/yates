@@ -95,7 +95,12 @@ export const lockAndRead = async (
 		// Extensions applied after Yates see the filter, but could replace it or
 		// return other rows. Prisma calls these hooks closer to the database.
 		const rows = await query(addFilter(args, filter), {
-			argsMapper: (finalArgs: any) => addFilter(finalArgs, filter),
+			argsMapper: (finalArgs: any) => {
+				const filtered = addFilter(finalArgs, filter);
+				// Prisma handles take: 0 locally. Even a WHERE false query can
+				// spend seconds compiling complex row-level security policies.
+				return writable.length ? filtered : { ...filtered, take: 0 };
+			},
 			unpacker: (result: Row[]) => {
 				fetched ??= new Map();
 				for (const row of result) fetched.set(row, row.id);

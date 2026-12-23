@@ -132,8 +132,7 @@ describe("findManyWritable", () => {
 		}
 	});
 
-	it("should not write to the rows", async () => {
-		const user = await createUser("unchanged");
+	const traceQueries = () => {
 		const statements: string[] = [];
 		const prisma = createPrismaClient({
 			log: [{ emit: "event", level: "query" }],
@@ -141,6 +140,12 @@ describe("findManyWritable", () => {
 		(prisma as any).$on("query", ({ query }: { query: string }) =>
 			statements.push(query),
 		);
+		return { prisma, statements };
+	};
+
+	it("should not write to the rows", async () => {
+		const user = await createUser("unchanged");
+		const { prisma, statements } = traceQueries();
 		const { client } = await createScopedClient(
 			{ readable: [user.id], writable: [user.id] },
 			prisma,
@@ -160,6 +165,24 @@ describe("findManyWritable", () => {
 		expect(
 			await admin.user.findUniqueOrThrow({ where: { id: user.id } }),
 		).toEqual(user);
+	});
+
+	it("skips the second database read when no requested row is writable", async () => {
+		const user = await createUser("readable");
+		const { prisma, statements } = traceQueries();
+		const { client } = await createScopedClient(
+			{ readable: [user.id], writable: [] },
+			prisma,
+		);
+		const findMany = jest.fn(({ query }) => query({ take: 1 }));
+		const extended = client.$extends({ query: { user: { findMany } } });
+
+		statements.length = 0;
+		expect(await findManyWritable(extended, "user", [user.id], {})).toEqual([]);
+		expect(findMany).toHaveBeenCalledTimes(1);
+		expect(
+			statements.filter((sql) => sql.includes('FROM "public"."User"')),
+		).toEqual([expect.stringContaining("FOR NO KEY UPDATE")]);
 	});
 
 	it("should apply findMany arguments to the writable rows", async () => {
