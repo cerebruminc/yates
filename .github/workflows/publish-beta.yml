@@ -1,18 +1,18 @@
-name: Publish beta package
+# npm checks the calling workflow filename. Keep both publish paths in publish-beta.yml.
+name: Release and publish
 on:
   pull_request:
     branches:
       - master
-  # npm trusted publishing is registered for this filename only.
-  # release-please.yml calls this workflow so production publishes
-  # present the same OIDC workflow claim as beta publishes.
-  workflow_call:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
     inputs:
       publish:
-        description: Publish the package.json version to npm latest
+        description: Republish the current master version to npm latest instead of running release-please
         type: boolean
-        required: true
-  workflow_dispatch:
+        default: false
 
 jobs:
   release:
@@ -43,8 +43,9 @@ jobs:
       # Update package version to a beta release, including the git commit sha
       - name: Bump package.json
         run: |
-          npm --no-git-tag-version version $(npm show . version)-beta.dangerous.$(git rev-parse --short HEAD)
-          echo "BETA_PACKAGE_VERSION=$(npm show . version)-beta.dangerous.$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+          version="$(npm show . version)-beta.dangerous.$(git rev-parse --short HEAD)"
+          npm --no-git-tag-version version "$version"
+          echo "BETA_PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
 
       # Publish version to npm
       - name: Publish beta package
@@ -69,17 +70,37 @@ jobs:
             Published beta package version: `${{ env.BETA_PACKAGE_VERSION }}`
           reactions: eyes
 
-  publish:
+  release-please:
+    if: github.ref == 'refs/heads/master' && !inputs.publish
     runs-on: ubuntu-latest
-    # push: release-please called this workflow after creating a release.
-    # workflow_dispatch: manual republish from master.
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && inputs.publish == true)
+    permissions:
+      contents: read
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: googleapis/release-please-action@v5
+        id: release
+        with:
+          release-type: node
+          token: ${{ secrets.GHA_NODEJS_TOKEN }}
+
+  publish:
+    needs: release-please
+    # A manual republish deliberately skips release-please.
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      ((success() && needs.release-please.outputs.release_created == 'true') ||
+       (!cancelled() && inputs.publish))
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.publish && github.sha || needs.release-please.outputs.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -90,12 +111,6 @@ jobs:
 
       - name: Install deps
         run: npm ci
-
-      - name: Only manual publishes from master
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master'
-        run: |
-          echo "Refusing to publish from ${{ github.ref }}"
-          exit 1
 
       - name: Publish package
         run: npm publish --access public --tag latest
