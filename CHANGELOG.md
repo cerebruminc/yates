@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.1.2](https://github.com/cerebruminc/yates/compare/v5.1.1...v5.1.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* preserve shared policies when revoking role grants ([72500c0](https://github.com/cerebruminc/yates/commit/72500c0c3bcceb43bfe44067ec31abf9cc299f00))
+
 ## [5.1.1](https://github.com/cerebruminc/yates/compare/v5.1.0...v5.1.1) (2026-12-23)
 
 
